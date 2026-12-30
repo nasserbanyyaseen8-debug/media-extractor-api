@@ -1,15 +1,16 @@
 import asyncio
 import hashlib
 import hmac
+import json
 import os
 import shutil
 import tempfile
 import time
 from typing import Literal
-from urllib.parse import urlencode, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import yt_dlp
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
@@ -22,7 +23,7 @@ download_slots = asyncio.Semaphore(int(os.environ.get("MAX_CONCURRENT_DOWNLOADS"
 extract_slots = asyncio.Semaphore(8)
 
 app = FastAPI(title="Media Extractor API")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET"], allow_headers=["X-API-Key"])
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET", "POST"], allow_headers=["X-API-Key", "Content-Type"])
 
 
 def require_key(x_api_key: str = Header("")):
@@ -99,8 +100,28 @@ def health():
     return {"status": "ok"}
 
 
-@app.get("/extract", dependencies=[Depends(require_key)])
-async def extract(request: Request, url: str = Query(..., max_length=2048)):
+async def requested_url(request: Request) -> str:
+    """The video link from ?url=, a JSON body or a form body."""
+    data = dict(request.query_params)
+    if request.method == "POST":
+        body = (await request.body())[:8192].decode(errors="replace")
+        if "json" in request.headers.get("content-type", "") or body.lstrip().startswith("{"):
+            try:
+                parsed = json.loads(body)
+            except ValueError:
+                raise HTTPException(400, "The request body is not valid JSON")
+            if isinstance(parsed, dict):
+                data.update(parsed)
+        else:
+            data.update({k: v[0] for k, v in parse_qs(body).items()})
+    url = data.get("url") or data.get("link")
+    if not isinstance(url, str) or not url.strip() or len(url) > 2048:
+        raise HTTPException(400, 'Send the video link as "url"')
+    return url.strip()
+
+
+@app.api_route("/extract", methods=["GET", "POST"], dependencies=[Depends(require_key)])
+async def extract(request: Request, url: str = Depends(requested_url)):
     async with extract_slots:
         info = await asyncio.to_thread(get_info, url)
     formats = [d for f in info.get("formats") or [info] if (d := describe(f))]

@@ -1,6 +1,6 @@
 # Media Extractor API
 
-`GET /extract?url=<video link>` with header `X-API-Key: <API_KEY>`
+`GET /extract?url=<video link>`, or `POST /extract` with `{"url": "<video link>"}`, with header `X-API-Key: <API_KEY>`
 returns title, thumbnail, direct `formats` and ready `downloads` links.
 
 `downloads[].url` streams the file through this server (video as mp4, audio as mp3).
