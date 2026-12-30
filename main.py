@@ -15,12 +15,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.background import BackgroundTask
 
+import safe_proxy
+
 API_KEY = os.environ.get("API_KEY", "")
 LINK_TTL = int(os.environ.get("LINK_TTL_SECONDS", 3600))
 MAX_FILE_MB = int(os.environ.get("MAX_FILE_MB", 500))
 MAX_DURATION = int(os.environ.get("MAX_DURATION_SECONDS", 3 * 3600))
 download_slots = asyncio.Semaphore(int(os.environ.get("MAX_CONCURRENT_DOWNLOADS", 3)))
 extract_slots = asyncio.Semaphore(8)
+PROXY = safe_proxy.start()
 
 app = FastAPI(title="Media Extractor API")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET", "POST"], allow_headers=["X-API-Key", "Content-Type"])
@@ -66,8 +69,9 @@ def options(**extra):
         "extract_flat": "in_playlist",
         "playlistend": 1,
         "socket_timeout": 20,
-        # The generic extractor fetches any address, including private network ones.
-        "allowed_extractors": ["default", "-generic"],
+        # "Any link" needs the generic extractor, which opens whatever address it is
+        # given: the proxy refuses private ones.
+        "proxy": PROXY,
         **extra,
     }
 
@@ -84,6 +88,10 @@ def get_info(url: str) -> dict:
             # Some sites fail at random and work on the next try.
             if attempt == 2 or "No video formats found" not in str(e):
                 raise HTTPException(422, str(e).removeprefix("ERROR: "))
+    if info.get("_type") == "playlist" and info.get("extractor_key") == "Generic" and info.get("entries"):
+        # A web page with several videos on it: take the first one.
+        first = info["entries"][0]
+        info = {**first, "extractor_key": "Generic", "webpage_url": url}
     if info.get("_type") == "playlist":
         raise HTTPException(400, "Playlists are not supported, send a single video link")
     if info.get("is_live"):
@@ -242,6 +250,10 @@ def fetch(url: str, kind: str, quality: int, fmt: str, folder: str) -> tuple[str
             extra["format"] = f"bv*{skip}+ba{skip}/b{skip}"
             extra["format_sort"] = [f"res:{quality or 1080}", "vcodec:h264", "acodec:aac"]
             extra["merge_output_format"] = fmt
+            if info.get("extractor_key") == "Facebook" and fmt == "mp4":
+                # Its separate streams are AV1, which most iPhones can't play;
+                # the ready-made "hd" and "sd" files are H.264.
+                extra["format"] = f"b[format_id=hd]{skip}/b[format_id=sd]{skip}/{extra['format']}"
             # Single-file sources skip the merge, so convert their container too.
             extra["postprocessors"] = [{"key": "FFmpegVideoRemuxer", "preferedformat": fmt}]
         try:
