@@ -1,17 +1,18 @@
 import asyncio
 import hashlib
 import hmac
+import json
 import os
 import shutil
 import tempfile
 import time
 from typing import Literal
-from urllib.parse import urlencode, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import yt_dlp
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from starlette.background import BackgroundTask
 
 API_KEY = os.environ.get("API_KEY", "")
@@ -22,7 +23,26 @@ download_slots = asyncio.Semaphore(int(os.environ.get("MAX_CONCURRENT_DOWNLOADS"
 extract_slots = asyncio.Semaphore(8)
 
 app = FastAPI(title="Media Extractor API")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET"], allow_headers=["X-API-Key"])
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET", "POST"], allow_headers=["X-API-Key", "Content-Type"])
+
+
+ERROR_CODES = {
+    "login_required": ("sign in", "log in", "logged-in", "logged in", "login", "cookies", "private"),
+    "geo_blocked": ("in your country", "geo restrict", "geo-restrict"),
+    "content_unavailable": ("unavailable", "not available", "removed", "not found", "no video formats"),
+    "unsupported_url": ("no suitable extractor", "unsupported url", "must start with http"),
+}
+
+
+@app.exception_handler(HTTPException)
+async def error_response(request: Request, e: HTTPException):
+    text = str(e.detail).lower()
+    code = "unauthorized" if e.status_code == 401 else next(
+        (code for code, words in ERROR_CODES.items() if any(w in text for w in words)), "extraction_failed")
+    return JSONResponse(
+        {"ok": False, "error": {"code": code, "message": str(e.detail)[:280]}, "detail": e.detail},
+        status_code=e.status_code,
+    )
 
 
 def require_key(x_api_key: str = Header("")):
@@ -32,7 +52,7 @@ def require_key(x_api_key: str = Header("")):
         raise HTTPException(401, "Missing or wrong X-API-Key header")
 
 
-def sign(url: str, kind: str, quality: int, expires: int) -> str:
+def sign(url: str, kind: str, quality: int | str, expires: int) -> str:
     message = f"{url}\n{kind}\n{quality}\n{expires}".encode()
     return hmac.new(API_KEY.encode(), message, hashlib.sha256).hexdigest()
 
@@ -94,16 +114,76 @@ def describe(f: dict) -> dict | None:
     }
 
 
+QUALITIES = {"4K": 2160, "1080p": 1080, "720p": 720, "480p": 480}
+
+
+def app_variants(url: str, base: str, raw: list[dict]) -> list[dict]:
+    """The quality/format grid the Genius Media app picks from."""
+    videos = [f for f in raw if f.get("vcodec") != "none"]
+    sizes = [min(f.get("width") or f["height"], f["height"]) for f in videos if f.get("height")]
+    top = max(sizes, default=0)
+    has_audio = any(f.get("acodec") != "none" for f in raw)
+    # iPhones cannot play VP9 or AV1 in MP4, which is often all there is in 4K.
+    mp4_4k = any(
+        min(f.get("width") or 0, f.get("height") or 0) > 1440
+        and str(f.get("vcodec")).startswith(("avc", "h264", "hvc", "hev", "h265"))
+        for f in videos
+    )
+    variants = []
+    for quality, height in QUALITIES.items():
+        for fmt in ("MP4", "MKV", "M4A", "MP3"):
+            mode = "audio" if fmt in ("M4A", "MP3") else "video"
+            if mode == "audio":
+                available = has_audio
+            else:
+                # The smallest choice stays open for sources below it.
+                available = bool(videos) and (top >= height or quality == "480p" or (not top and quality != "4K"))
+                if fmt == "MP4" and quality == "4K":
+                    available = available and mp4_4k
+            query = urlencode({"url": url, "quality": quality, "format": fmt.lower(), "mode": mode})
+            variants.append({
+                "quality": quality,
+                "format": fmt,
+                "mode": mode,
+                "label": f"{fmt} · {'Audio' if mode == 'audio' else quality}",
+                "filesize": None,
+                "available": available,
+                "download_url": f"{base}/download?{query}",
+            })
+    return variants
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
 
 
-@app.get("/extract", dependencies=[Depends(require_key)])
-async def extract(request: Request, url: str = Query(..., max_length=2048)):
+async def requested_url(request: Request) -> str:
+    """The video link from ?url=, a JSON body or a form body."""
+    data = dict(request.query_params)
+    if request.method == "POST":
+        body = (await request.body())[:8192].decode(errors="replace")
+        if "json" in request.headers.get("content-type", "") or body.lstrip().startswith("{"):
+            try:
+                parsed = json.loads(body)
+            except ValueError:
+                raise HTTPException(400, "The request body is not valid JSON")
+            if isinstance(parsed, dict):
+                data.update(parsed)
+        else:
+            data.update({k: v[0] for k, v in parse_qs(body).items()})
+    url = data.get("url") or data.get("link")
+    if not isinstance(url, str) or not url.strip() or len(url) > 2048:
+        raise HTTPException(400, 'Send the video link as "url"')
+    return url.strip()
+
+
+@app.api_route("/extract", methods=["GET", "POST"], dependencies=[Depends(require_key)])
+async def extract(request: Request, url: str = Depends(requested_url)):
     async with extract_slots:
         info = await asyncio.to_thread(get_info, url)
-    formats = [d for f in info.get("formats") or [info] if (d := describe(f))]
+    raw = info.get("formats") or [info]
+    formats = [d for f in raw if (d := describe(f))]
     has_video = any(f["type"] != "audio" for f in formats)
     heights = sorted(
         {min(f["width"] or f["height"], f["height"]) for f in formats if f["type"] != "audio" and f["height"]},
@@ -124,18 +204,27 @@ async def extract(request: Request, url: str = Query(..., max_length=2048)):
         downloads = [{"type": "video", "quality": 1080, "url": link("video", 1080)}]
     downloads.append({"type": "audio", "quality": 0, "ext": "mp3", "url": link("audio", 0)})
 
+    variants = app_variants(url, f"{scheme}://{host}", raw)
     return {
-        "title": info.get("title"),
+        "ok": True,
+        "webpage_url": info.get("webpage_url") or url,
+        "is_direct": False,
+        "qualities": [q for q in QUALITIES if any(
+            v["quality"] == q and v["mode"] == "video" and v["available"] for v in variants)],
+        "formats": [f for f in ("MP4", "MKV", "M4A", "MP3") if any(
+            v["format"] == f and v["available"] for v in variants)],
+        "variants": variants,
+        "title": info.get("title") or "media",
         "uploader": info.get("uploader"),
         "duration_seconds": info.get("duration"),
         "thumbnail": info.get("thumbnail"),
         "source": info.get("extractor_key"),
         "downloads": downloads,
-        "formats": formats,
+        "sources": formats,
     }
 
 
-def fetch(url: str, kind: str, quality: int, folder: str) -> tuple[str, str]:
+def fetch(url: str, kind: str, quality: int, fmt: str, folder: str) -> tuple[str, str]:
     info = get_info(url)
     broken: list[str] = []
     for attempt in range(3):
@@ -147,12 +236,14 @@ def fetch(url: str, kind: str, quality: int, folder: str) -> tuple[str, str]:
         if kind == "audio":
             extra["format"] = f"ba{skip}/b{skip}"
             extra["postprocessors"] = [
-                {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}
+                {"key": "FFmpegExtractAudio", "preferredcodec": fmt, "preferredquality": "192"}
             ]
         else:
             extra["format"] = f"bv*{skip}+ba{skip}/b{skip}"
             extra["format_sort"] = [f"res:{quality or 1080}", "vcodec:h264", "acodec:aac"]
-            extra["merge_output_format"] = "mp4"
+            extra["merge_output_format"] = fmt
+            # Single-file sources skip the merge, so convert their container too.
+            extra["postprocessors"] = [{"key": "FFmpegVideoRemuxer", "preferedformat": fmt}]
         try:
             with yt_dlp.YoutubeDL(options(**extra)) as ydl:
                 result = ydl.extract_info(url)
@@ -183,15 +274,33 @@ def fetch(url: str, kind: str, quality: int, folder: str) -> tuple[str, str]:
 
 
 @app.get("/download")
-async def download(url: str, kind: Literal["video", "audio"], quality: int, expires: int, sig: str):
-    if not API_KEY or not hmac.compare_digest(sig.encode(), sign(url, kind, quality, expires).encode()):
-        raise HTTPException(403, "Invalid download link")
-    if expires < time.time():
-        raise HTTPException(410, "Download link expired, call /extract again")
+async def download(
+    url: str,
+    kind: Literal["video", "audio"] | None = None,
+    mode: Literal["video", "audio"] | None = None,
+    quality: str = "1080p",
+    format: Literal["mp4", "mkv", "mp3", "m4a"] | None = None,
+    expires: int = 0,
+    sig: str = "",
+    x_api_key: str = Header(""),
+):
+    """Opened either with a signed link from /extract or with the X-API-Key header."""
+    kind = kind or mode or "video"
+    if sig and API_KEY:
+        if not hmac.compare_digest(sig.encode(), sign(url, kind, quality, expires).encode()):
+            raise HTTPException(403, "Invalid download link")
+        if expires < time.time():
+            raise HTTPException(410, "Download link expired, call /extract again")
+    else:
+        require_key(x_api_key)
+    height = QUALITIES.get(quality) or (int(quality) if quality.isdigit() else 1080)
+    fmt = format or ("mp3" if kind == "audio" else "mp4")
+    if (fmt in ("mp3", "m4a")) != (kind == "audio"):
+        raise HTTPException(400, "format does not match the kind of download")
     folder = tempfile.mkdtemp()
     try:
         async with download_slots:
-            path, name = await asyncio.to_thread(fetch, url, kind, quality, folder)
+            path, name = await asyncio.to_thread(fetch, url, kind, height, fmt, folder)
     except BaseException:
         shutil.rmtree(folder, ignore_errors=True)
         raise
