@@ -215,7 +215,7 @@ async def search_youtube(q: str, limit: int = 8):
                 "thumbnail": entry.get("thumbnail") or (
                     f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
                 ),
-                "url": entry.get("url") or f"https://www.youtube.com/watch?v={video_id}",
+                "url": entry.get("webpage_url") or f"https://www.youtube.com/watch?v={video_id}",
             })
         return items
 
