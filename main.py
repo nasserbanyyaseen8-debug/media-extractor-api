@@ -188,6 +188,43 @@ def app_variants(url: str, base: str, raw: list[dict], expires: int) -> list[dic
 def health():
     return {"status": "ok"}
 
+@app.get("/search", dependencies=[Depends(enforce_rate_limit)])
+async def search_youtube(q: str, limit: int = 8):
+    """Search public YouTube metadata only; this endpoint does not download media."""
+    query = q.strip()
+    if not query or len(query) > 160:
+        raise HTTPException(400, "Search query must be between 1 and 160 characters")
+    if not API_KEY:
+        raise HTTPException(503, "API_KEY is not configured on the server")
+    count = max(1, min(limit, 12))
+
+    def run_search():
+        with yt_dlp.YoutubeDL(options(extract_flat=True, playlistend=count)) as ydl:
+            result = ydl.extract_info(f"ytsearch{count}:{query}", download=False)
+        entries = result.get("entries") or []
+        items = []
+        for entry in entries:
+            video_id = entry.get("id")
+            if not video_id:
+                continue
+            items.append({
+                "id": video_id,
+                "title": entry.get("title") or "YouTube video",
+                "channel": entry.get("channel") or entry.get("uploader") or "",
+                "duration": entry.get("duration"),
+                "thumbnail": entry.get("thumbnail") or (
+                    f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+                ),
+                "url": entry.get("url") or f"https://www.youtube.com/watch?v={video_id}",
+            })
+        return items
+
+    try:
+        items = await asyncio.to_thread(run_search)
+    except yt_dlp.utils.DownloadError as e:
+        raise HTTPException(422, str(e).removeprefix("ERROR: "))
+    return {"ok": True, "results": items}
+
 
 async def requested_url(request: Request) -> str:
     """The video link from ?url=, a JSON body or a form body."""
