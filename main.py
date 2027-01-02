@@ -34,7 +34,11 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET", "P
 
 
 ERROR_CODES = {
-    "login_required": ("sign in", "log in", "logged-in", "logged in", "login", "cookies", "private"),
+    "login_required": (
+        "sign in to confirm", "log in to confirm", "sign in required", "login required",
+        "authentication required", "members-only", "members only", "private video",
+        "this video is private", "video is private", "not authorized to access",
+    ),
     "geo_blocked": ("in your country", "geo restrict", "geo-restrict"),
     "content_unavailable": ("unavailable", "not available", "removed", "not found", "no video formats"),
     "unsupported_url": ("no suitable extractor", "unsupported url", "must start with http"),
