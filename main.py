@@ -6,6 +6,7 @@ import os
 import shutil
 import tempfile
 import time
+from collections import defaultdict, deque
 from typing import Literal
 from urllib.parse import parse_qs, urlencode, urlparse
 
@@ -23,6 +24,9 @@ MAX_FILE_MB = int(os.environ.get("MAX_FILE_MB", 500))
 MAX_DURATION = int(os.environ.get("MAX_DURATION_SECONDS", 3 * 3600))
 download_slots = asyncio.Semaphore(int(os.environ.get("MAX_CONCURRENT_DOWNLOADS", 3)))
 extract_slots = asyncio.Semaphore(8)
+RATE_LIMIT_WINDOW = int(os.environ.get("RATE_LIMIT_WINDOW_SECONDS", 60))
+RATE_LIMIT_MAX = int(os.environ.get("RATE_LIMIT_MAX_REQUESTS", 6))
+request_times: dict[str, deque[float]] = defaultdict(deque)
 PROXY = safe_proxy.start()
 
 app = FastAPI(title="Media Extractor API")
@@ -53,6 +57,19 @@ def require_key(x_api_key: str = Header("")):
         raise HTTPException(503, "API_KEY is not configured on the server")
     if not hmac.compare_digest(x_api_key.encode(), API_KEY.encode()):
         raise HTTPException(401, "Missing or wrong X-API-Key header")
+
+
+def enforce_rate_limit(request: Request):
+    # Lightweight per-instance abuse control for the public mobile endpoint.
+    # Configure a shared gateway/WAF limit as well when running multiple replicas.
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    bucket = request_times[client_ip]
+    while bucket and now - bucket[0] > RATE_LIMIT_WINDOW:
+        bucket.popleft()
+    if len(bucket) >= RATE_LIMIT_MAX:
+        raise HTTPException(429, "Too many requests. Please wait before trying again.")
+    bucket.append(now)
 
 
 def sign(url: str, kind: str, quality: int | str, expires: int) -> str:
@@ -125,7 +142,7 @@ def describe(f: dict) -> dict | None:
 QUALITIES = {"4K": 2160, "1080p": 1080, "720p": 720, "480p": 480}
 
 
-def app_variants(url: str, base: str, raw: list[dict]) -> list[dict]:
+def app_variants(url: str, base: str, raw: list[dict], expires: int) -> list[dict]:
     """The quality/format grid the Genius Media app picks from."""
     videos = [f for f in raw if f.get("vcodec") != "none"]
     sizes = [min(f.get("width") or f["height"], f["height"]) for f in videos if f.get("height")]
@@ -148,7 +165,13 @@ def app_variants(url: str, base: str, raw: list[dict]) -> list[dict]:
                 available = bool(videos) and (top >= height or quality == "480p" or (not top and quality != "4K"))
                 if fmt == "MP4" and quality == "4K":
                     available = available and mp4_4k
-            query = urlencode({"url": url, "quality": quality, "format": fmt.lower(), "mode": mode})
+            kind = "audio" if mode == "audio" else "video"
+            signed_quality = 0 if kind == "audio" else height
+            signature = sign(url, kind, signed_quality, expires)
+            query = urlencode({
+                "url": url, "kind": kind, "quality": signed_quality,
+                "format": fmt.lower(), "expires": expires, "sig": signature
+            })
             variants.append({
                 "quality": quality,
                 "format": fmt,
@@ -186,8 +209,10 @@ async def requested_url(request: Request) -> str:
     return url.strip()
 
 
-@app.api_route("/extract", methods=["GET", "POST"], dependencies=[Depends(require_key)])
+@app.api_route("/extract", methods=["GET", "POST"], dependencies=[Depends(enforce_rate_limit)])
 async def extract(request: Request, url: str = Depends(requested_url)):
+    if not API_KEY:
+        raise HTTPException(503, "API_KEY is not configured on the server")
     async with extract_slots:
         info = await asyncio.to_thread(get_info, url)
     raw = info.get("formats") or [info]
@@ -212,7 +237,7 @@ async def extract(request: Request, url: str = Depends(requested_url)):
         downloads = [{"type": "video", "quality": 1080, "url": link("video", 1080)}]
     downloads.append({"type": "audio", "quality": 0, "ext": "mp3", "url": link("audio", 0)})
 
-    variants = app_variants(url, f"{scheme}://{host}", raw)
+    variants = app_variants(url, f"{scheme}://{host}", raw, expires)
     return {
         "ok": True,
         "webpage_url": info.get("webpage_url") or url,
